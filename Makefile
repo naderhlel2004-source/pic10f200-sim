@@ -1,13 +1,16 @@
 CC     = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g -Iinclude -Isrc
-SRC    = src/p10_core.c
+SRC    = src/p10_core.c src/p10_exec.c
+HDR    = include/pic10f200.h src/p10_internal.h
+TESTS  = build/test_reset build/test_step
 
-build/test_reset: tests/test_reset.c $(SRC) include/pic10f200.h src/p10_internal.h
+build/%: tests/%.c $(SRC) $(HDR)
 	mkdir -p build
-	$(CC) $(CFLAGS) tests/test_reset.c $(SRC) -o build/test_reset
+	$(CC) $(CFLAGS) $< $(SRC) -o $@
 
-test: build/test_reset
+test: $(TESTS)
 	./build/test_reset
+	./build/test_step
 
 clean:
 	rm -rf build

@@ -21,5 +21,5 @@ typedef struct p10sim p10sim_t;
 p10sim_t    *p10_create(void);
 void         p10_destroy(p10sim_t *s);
 p10_status_t p10_reset(p10sim_t *s);
-
+p10_status_t p10_step(p10sim_t *s, uint32_t n_instr, uint64_t *cycles);
 #endif /* PIC10F200_H */

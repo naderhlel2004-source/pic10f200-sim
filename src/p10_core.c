@@ -36,6 +36,7 @@ p10sim_t *p10_create(void)
     for (int i = 0; i < P10_ROM_WORDS; i++) {
         s->rom[i] = 0x0FFF;  /* memoire flash vierge */
     }
+     s->rom[0xFF] = 0x0CFE;  /* calibration : MOVLW 0xFE (valeur simulee par defaut) */
     p10_reset(s);
     return s;
 }
