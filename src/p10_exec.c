@@ -9,7 +9,12 @@ static p10_status_t exec_one(p10sim_t *s, unsigned *cyc)
         /* 3. EXECUTER : ne rien faire */
     } else if ((word & 0x0F00) == 0x0C00) {   /* MOVLW k = 1100 kkkk kkkk */
         s->w = (uint8_t)(word & 0x00FF);      /* W recoit la constante k */
-    } else {
+    }  else if ((word & 0x0FE0) == 0x0020) {   /* MOVWF f = 0000 001f ffff */
+        p10_status_t st = p10_mem_write(s, (uint8_t)(word & 0x1F), s->w);
+        if (st != P10_OK) {
+            return st;                        /* rien n'a ete modifie */
+        }}
+     else {
         return P10_ERR_STATE;                 /* recette pas encore apprise */
     }
 

@@ -37,5 +37,6 @@ struct p10sim {
     /* Horloge */
     uint64_t cycles;      /* cycles d'instruction ecoules */
 };
-
+uint8_t      p10_mem_read(const p10sim_t *s, uint8_t addr);
+p10_status_t p10_mem_write(p10sim_t *s, uint8_t addr, uint8_t value);
 #endif /* P10_INTERNAL_H */
