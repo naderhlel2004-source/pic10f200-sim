@@ -1,1 +1,8 @@
 build/
+__pycache__/
+*.pyc
+agent_work/
+agent_log.jsonl
+*.cod
+*.lst
+.env
