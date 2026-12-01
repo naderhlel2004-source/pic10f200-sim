@@ -6,3 +6,5 @@ agent_log.jsonl
 *.cod
 *.lst
 .env
+node_modules/
+.venv/
