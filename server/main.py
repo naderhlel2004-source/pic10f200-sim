@@ -133,3 +133,17 @@ def reset() -> dict:
 def get_state() -> dict:
     with lock:
         return snapshot()
+EXAMPLES_DIR = ROOT / "examples" / "asm"
+
+
+@app.get("/api/examples")
+def list_examples():
+    return {"examples": sorted(p.stem for p in EXAMPLES_DIR.glob("*.asm"))}
+
+
+@app.get("/api/examples/{name}")
+def get_example(name: str):
+    path = EXAMPLES_DIR / f"{name}.asm"
+    if not re.fullmatch(r"[A-Za-z0-9_]+", name) or not path.is_file():
+        raise HTTPException(status_code=404, detail="exemple inconnu")
+    return {"name": name, "source": path.read_text(encoding="utf-8")}
