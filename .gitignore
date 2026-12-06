@@ -1,10 +1,27 @@
+# secrets and local config
+.env
+
+# agent output and logs (may contain your prompts and code)
+agent_log.jsonl
+agent_work/
+
+# build output (rebuild with `make lib`)
 build/
+*.so
+*.dll
+*.dylib
+*.o
+
+# Python
 __pycache__/
 *.pyc
-agent_work/
-agent_log.jsonl
-*.cod
-*.lst
-.env
-node_modules/
 .venv/
+
+# Node / Vite (adjust the folder if your frontend lives in a subfolder)
+node_modules/
+dist/
+
+# editors and OS
+.vscode/
+.idea/
+.DS_Store
