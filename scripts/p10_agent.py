@@ -14,6 +14,7 @@ lue dans l'environnement (F43, NF08), nombre d'iterations borne (F37).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -39,13 +40,29 @@ sauts et les tests vrais), 4 broches GP0-GP3 (GP3 entree seule).
 Regles imperatives :
 1. Toute valeur d'execution (registre, cycle, niveau de broche, evenement) que tu affirmes doit
    provenir d'un appel d'outil dans cette session. Ne devine jamais un etat : appelle l'outil.
-2. Pour ecrire un programme : redige le code assembleur (gpasm, p=10f200), appelle `assemble`
-   (l'utilisateur doit valider), charge le HEX avec `load_hex`, execute avec `run`, puis compare
-   le comportement observe (etat, trace, evenements) au comportement demande. Corrige si l'ecart
-   persiste, dans la limite d'iterations autorisee.
+2. Pour ecrire un programme : calcule d'abord le cout en cycles (voir regle 6), redige le code
+   assembleur (gpasm, p=10f200), appelle `assemble`, charge le HEX avec `load_hex`, execute avec
+   `run`, puis compare la mesure a la valeur demandee. Si l'ecart depasse la tolerance donnee
+   (10 % par defaut), corrige le code et recommence dans la limite d'iterations autorisee, sans
+   repondre avant. Ne presente jamais une mesure hors tolerance comme un succes.
 3. Pour deboguer : utilise get_events, get_state, get_trace et disassemble, puis cite le cycle,
    le PC et les registres concernes.
-4. Signale tout depassement des limites du composant. Reponds en francais, de facon concise."""
+4. Si un outil echoue, n'en deduis pas que le simulateur est vide : verifie d'abord avec get_state
+   ou disassemble avant de conclure qu'aucun programme n'est charge.
+5. Signale tout depassement des limites du composant. Reponds en francais, de facon concise.
+6. gpasm : la base par defaut est l'HEXADECIMAL ('movlw 30' charge 0x30 = 48). Ecris toujours les
+   decimaux avec d'NN' ou .NN, les binaires avec b'...'. Temporisation : une boucle
+   `decfsz f,F` + `goto` avec compteur N coute 3*(N-1)+2 cycles (N=0 donne 256) ; ajoute les
+   instructions voisines (movlw, movwf, bsf/bcf, xorwf = 1 cycle ; goto, call, retlw = 2) et des
+   `nop` pour ajuster.
+7. Inclus toujours `__CONFIG _MCLRE_OFF & _CP_OFF & _WDT_OFF` (sauf demande contraire) et
+   affiche le code assembleur final dans ta reponse. Avant `tris GPIO`, charge toujours W
+   explicitement (movlw b'1110' pour GP0 en sortie) : ne te fie jamais a la valeur de W au
+   demarrage.
+8. `run` retourne pin_periods (periode mesuree par le simulateur, par broche) : utilise-la pour
+   comparer a la cible ; n'appelle get_trace que si tu as besoin du detail des fronts.
+   Chaque appel d'outil est compte : n'appelle pas get_state ou get_trace sans besoin.
+9. Ne montre pas tes hesitations : donne directement la mesure, l'ecart en % et le code final."""
 
 
 # ----------------------------------------------------------------------
@@ -61,6 +78,8 @@ class AgentConfig:
     max_tokens: int = 2000
     max_llm_calls: int = 12          # plafond d'appels au LLM par question
     max_iterations: int = 5          # plafond de la boucle assemblage/test (F37)
+    max_total_s: float = 120.0       # duree totale maximale d'une question (tous appels LLM compris)
+    thinking_level: str = ""         # Gemini 3+ : "low", "medium" ou "high" ; vide = defaut du modele
     assembler: str = "gpasm"
     workdir: str = "agent_work"
     log_path: str = "agent_log.jsonl"
@@ -182,9 +201,185 @@ class AnthropicProvider(Provider):
         return {"text": text, "tool_calls": calls, "content": content}
 
 
+class GeminiProvider(Provider):
+    """API generateContent de Google Gemini (HTTPS, cle lue dans l'environnement).
+
+    L'agent garde en interne le format de messages d'Anthropic (blocs text /
+    tool_use / tool_result) ; ce fournisseur le convertit a l'aller et au
+    retour. Les signatures de reflexion (thoughtSignature) des appels de
+    fonction sont conservees telles quelles : les modeles Gemini 3 et plus les
+    exigent a chaque etape (sinon erreur 400).
+    """
+
+    MAX_RETRIES = 2          # nouvelles tentatives sur 429 (limite par minute) et 503 (surcharge)
+    MAX_WAIT_S = 60.0        # on n'attend jamais plus longtemps que cela
+    BACKOFF_503_S = 5.0      # attente de base apres un 503, multipliee par le numero de tentative
+
+    def __init__(self, cfg: AgentConfig, sleep: Callable[[float], None] = time.sleep) -> None:
+        if not cfg.api_url.lower().startswith("https://"):
+            raise ValueError("NF08 : l'URL du LLM doit etre en HTTPS")
+        self.cfg = cfg
+        self._sleep = sleep
+        self._counter = 0
+
+    def api_key(self) -> str:
+        key = os.environ.get(self.cfg.api_key_env, "")
+        if not key:
+            raise LLMUnavailable(f"cle d'acces absente (variable d'environnement {self.cfg.api_key_env})")
+        return key
+
+    # -- conversion des outils et des messages --------------------------
+    @staticmethod
+    def convert_tools(tools: List[dict]) -> List[dict]:
+        decls = []
+        for t in tools:
+            decl: dict = {"name": t["name"], "description": t["description"]}
+            schema = t.get("input_schema", {})
+            if schema.get("properties"):      # Gemini refuse un objet sans proprietes
+                params = {"type": "object", "properties": schema["properties"]}
+                if schema.get("required"):
+                    params["required"] = schema["required"]
+                decl["parameters"] = params
+            decls.append(decl)
+        return [{"functionDeclarations": decls}]
+
+    @staticmethod
+    def convert_messages(messages: List[dict]) -> List[dict]:
+        contents: List[dict] = []
+        names: Dict[str, tuple] = {}          # id d'appel -> (nom de la fonction, id fourni par Gemini ?)
+        for msg in messages:
+            blocks = msg["content"]
+            if isinstance(blocks, str):
+                blocks = [{"type": "text", "text": blocks}]
+            parts: List[dict] = []
+            for b in blocks:
+                kind = b.get("type")
+                if kind == "text":
+                    if b.get("text"):
+                        tpart: dict = {"text": b["text"]}
+                        if b.get("thought_signature"):
+                            tpart["thoughtSignature"] = b["thought_signature"]
+                        parts.append(tpart)
+                elif kind == "tool_use":
+                    native = bool(b.get("gemini_id"))
+                    names[b["id"]] = (b["name"], native)
+                    call: dict = {"name": b["name"], "args": b.get("input", {})}
+                    if native:
+                        call["id"] = b["id"]            # Gemini 3+ : l'id doit revenir tel quel
+                    part: dict = {"functionCall": call}
+                    if b.get("thought_signature"):
+                        part["thoughtSignature"] = b["thought_signature"]
+                    parts.append(part)
+                elif kind == "tool_result":
+                    try:
+                        value = json.loads(b["content"])
+                    except (TypeError, ValueError):
+                        value = b["content"]
+                    resp = value if isinstance(value, dict) else {"result": value}
+                    fname, native = names.get(b["tool_use_id"], ("unknown", False))
+                    fr: dict = {"name": fname, "response": resp}
+                    if native:
+                        fr["id"] = b["tool_use_id"]
+                    parts.append({"functionResponse": fr})
+            if parts:
+                contents.append({"role": "model" if msg["role"] == "assistant" else "user", "parts": parts})
+        return contents
+
+    def build_payload(self, system: str, messages: List[dict], tools: List[dict]) -> dict:
+        gen: dict = {"maxOutputTokens": self.cfg.max_tokens}
+        if self.cfg.thinking_level:
+            gen["thinkingConfig"] = {"thinkingLevel": self.cfg.thinking_level}
+        return {"system_instruction": {"parts": [{"text": system}]},
+                "contents": self.convert_messages(messages),
+                "tools": self.convert_tools(tools),
+                "generationConfig": gen}
+
+    def _url(self) -> str:
+        return self.cfg.api_url.replace("{model}", self.cfg.model)
+
+    @staticmethod
+    def _retry_delay(body: bytes) -> Optional[float]:
+        """Delai propose par Google dans l'erreur 429 ('retryDelay': '22s'), ou None."""
+        try:
+            for d in json.loads(body.decode("utf-8")).get("error", {}).get("details", []):
+                delay = d.get("retryDelay")
+                if delay:
+                    return float(str(delay).rstrip("s"))
+        except (ValueError, AttributeError):
+            pass
+        return None
+
+    def chat(self, system: str, messages: List[dict], tools: List[dict]) -> dict:
+        key = self.api_key()
+        body = json.dumps(self.build_payload(system, messages, tools)).encode("utf-8")
+        data: dict = {}
+        for attempt in range(self.MAX_RETRIES + 1):
+            req = urllib.request.Request(self._url(), data=body, method="POST", headers={
+                "content-type": "application/json", "x-goog-api-key": key})
+            try:
+                with urllib.request.urlopen(req, timeout=self.cfg.timeout_s) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                raw = exc.read() if hasattr(exc, "read") else b""
+                if exc.code == 429 and attempt < self.MAX_RETRIES:
+                    delay = self._retry_delay(raw)
+                    if delay is not None and delay <= self.MAX_WAIT_S:
+                        self._sleep(delay + 1)
+                        continue
+                if exc.code == 503 and attempt < self.MAX_RETRIES:
+                    self._sleep(self.BACKOFF_503_S * (attempt + 1))
+                    continue
+                hint = {400: " (requete refusee : verifier le modele et la cle)",
+                        403: " (acces refuse : cle invalide ou projet restreint)",
+                        404: " (modele introuvable : verifier le nom dans config.json)",
+                        429: " (quota gratuit epuise : attendre ou changer de modele)",
+                        503: " (modele surcharge : reessayer plus tard ou changer de modele)"}.get(exc.code, "")
+                raise LLMUnavailable(f"erreur HTTP {exc.code} du fournisseur{hint}") from None
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise LLMUnavailable(f"fournisseur injoignable : {type(exc).__name__}") from None
+            except json.JSONDecodeError:
+                raise LLMUnavailable("reponse du fournisseur illisible") from None
+        cands = data.get("candidates") or []
+        parts = (cands[0].get("content", {}).get("parts") or []) if cands else []
+        if not parts:
+            reason = (cands[0].get("finishReason") if cands
+                      else data.get("promptFeedback", {}).get("blockReason")) or "inconnue"
+            raise LLMUnavailable(f"reponse vide du fournisseur (raison : {reason} ; "
+                                 "si MAX_TOKENS, augmenter max_tokens)")
+        content: List[dict] = []
+        calls: List[dict] = []
+        text = ""
+        for p in parts:
+            if p.get("thought"):                # resume de reflexion : jamais reinjecte comme texte
+                continue
+            if "functionCall" in p:
+                self._counter += 1
+                fc = p["functionCall"]
+                native_id = fc.get("id")            # Gemini 3+ renvoie toujours un id
+                call = {"id": native_id or f"gemini_call_{self._counter}", "name": fc["name"],
+                        "input": fc.get("args", {})}
+                calls.append(call)
+                block = {"type": "tool_use", **call}
+                if native_id:
+                    block["gemini_id"] = True
+                if p.get("thoughtSignature"):
+                    block["thought_signature"] = p["thoughtSignature"]
+                content.append(block)
+            elif "text" in p:
+                text += p["text"]
+                tblock = {"type": "text", "text": p["text"]}
+                if p.get("thoughtSignature"):
+                    tblock["thought_signature"] = p["thoughtSignature"]
+                content.append(tblock)
+        return {"text": text, "tool_calls": calls, "content": content}
+
+
 def make_provider(cfg: AgentConfig) -> Provider:
     if cfg.provider == "anthropic":
         return AnthropicProvider(cfg)
+    if cfg.provider == "gemini":
+        return GeminiProvider(cfg)
     raise ValueError(f"fournisseur inconnu : {cfg.provider}")
 
 
@@ -233,7 +428,21 @@ def _tool(name: str, description: str, props: Optional[dict] = None, required: O
     return {"name": name, "description": description,
             "input_schema": {"type": "object", "properties": props or {}, "required": required or []}}
 
+MAX_RUN_CYCLES = 5_000_000           # meme plafond que l'API REST du dashboard
+MAX_STEP_INSTR = 100_000
 
+_INC_RE = re.compile(r"\b(?:include|incbin)\b", re.IGNORECASE)
+_INC_OK = re.compile(r"""^\s*#?\s*include\s*[<"][A-Za-z0-9_]+\.inc[>"]\s*$""", re.IGNORECASE)
+
+
+def check_asm_source(source: str) -> Optional[tuple]:
+    """Refuse les directives qui lisent d'autres fichiers (seul `#include <nom.inc>` est permis).
+    Retourne (numero_de_ligne, message) ou None si la source est acceptable."""
+    for n, raw in enumerate(source.splitlines(), 1):
+        line = raw.split(";", 1)[0]
+        if _INC_RE.search(line) and not _INC_OK.match(line):
+            return n, "include/incbin non autorise (seul `#include <nom.inc>` est permis)"
+    return None
 INT = {"type": "integer"}
 TOOLS: List[dict] = [
     _tool("load_hex", "Charge un fichier Intel HEX (reset POR).", {"path": {"type": "string"}}, ["path"]),
@@ -269,8 +478,11 @@ def _default_confirm(question: str) -> bool:
 
 class Agent:
     def __init__(self, sim: P10Sim, provider: Provider, cfg: Optional[AgentConfig] = None,
-                 confirm: Optional[Callable[[str], bool]] = None) -> None:
+                 confirm: Optional[Callable[[str], bool]] = None,
+                 sim_lock: Optional[Any] = None) -> None:
         self.sim = sim
+        # verrou pris uniquement pendant les appels d'outils (pas pendant l'attente du LLM)
+        self._sim_lock = sim_lock if sim_lock is not None else contextlib.nullcontext()
         self.provider = provider
         self.cfg = cfg or AgentConfig()
         self.confirm = confirm or _default_confirm
@@ -279,15 +491,45 @@ class Agent:
         self.messages: List[dict] = []
         self.ledger: set = set()
         self._iterations = 0
+        self.context_note = ""            # etat du simulateur connu au demarrage (programme deja charge)
+        self.editor_source: Optional[str] = None   # derniere source assemblee ET chargee pendant la question
+        self._assembled: Dict[str, str] = {}       # chemin du .hex -> source assemblee
+        self._human_wait_s = 0.0                   # temps passé à attendre l'utilisateur (exclu du délai total)
+
+    def set_loaded_program(self, path: str) -> None:
+        """Informe le LLM qu'un programme est deja charge (sinon il devine un nom de fichier)."""
+        words = sum(1 for a in range(255) if self.sim.read_rom(a) != 0x0FFF)
+        self.context_note = (f"Programme deja charge dans le simulateur : {path} ({words} mots de programme). "
+                             "Ne le recharge pas avec load_hex sauf si l'utilisateur donne un autre fichier ; "
+                             "inspecte-le avec disassemble, run, get_state et get_trace.")
+
+    def _system(self) -> str:
+        return SYSTEM_PROMPT + ("\n\n" + self.context_note if self.context_note else "")
 
     # -- outils --------------------------------------------------------
     def _summary(self) -> dict:
         st = self.sim.state()
         return {k: st[k] for k in ("cycles", "pc", "w", "status", "tmr0", "gpio_pins", "sleeping")}
 
+    def _pin_periods(self) -> dict:
+        """Periode complete (front montant a front montant) par broche, mesuree sur la trace."""
+        rises: Dict[int, list] = {}
+        for e in self.sim.trace().get("edges", []):
+            if e["level"] == 1:
+                rises.setdefault(e["pin"], []).append(e["cycle"])
+        out = {}
+        for pin, cyc in rises.items():
+            if len(cyc) >= 2:
+                gaps = sorted(b - a for a, b in zip(cyc, cyc[1:]))
+                out[f"GP{pin}"] = {"rising_edges": len(cyc), "period_cycles": gaps[len(gaps) // 2]}
+        return out
+
     def _assemble(self, name: str, source: str) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9_]{1,40}", name or ""):
             return {"error": "nom invalide (lettres, chiffres, _ ; 40 caracteres max)"}
+        bad = check_asm_source(source)
+        if bad:
+            return {"error": f"source refusee, ligne {bad[0]} : {bad[1]}"}
         exe = shutil.which(self.cfg.assembler)
         if exe is None:
             return {"error": f"assembleur {self.cfg.assembler} introuvable"}
@@ -298,9 +540,13 @@ class Agent:
         asm, hexf = wd / f"{name}.asm", wd / f"{name}.hex"
         question = (f"L'agent veut ecrire {asm} et lancer `{self.cfg.assembler} -o {hexf.name} {asm.name}`.\n"
                     f"--- code ---\n{source}\n------------\nAutoriser ?")
-        if not self.confirm(question):
+        t0 = time.monotonic()
+        approved = self.confirm(question)
+        self._human_wait_s += time.monotonic() - t0
+        if not approved:
             self.journal.log("refused", what="assemble", name=name)
-            return {"error": "refuse par l'utilisateur : aucun fichier ecrit, aucun outil lance"}
+            return {"error": "refuse par l'utilisateur : aucun fichier ecrit, aucun outil lance. "
+                             "Ne redemande pas : explique a l'utilisateur ce que tu voulais faire."}
         self._iterations += 1
         wd.mkdir(parents=True, exist_ok=True)
         asm.write_text(source, encoding="utf-8")
@@ -310,13 +556,22 @@ class Agent:
                   if "Error" in ln or "error" in ln or "Warning" in ln]
         if proc.returncode != 0 or not hexf.exists():
             return {"ok": False, "errors": errors[:20]}
+        self._assembled[str(hexf.resolve())] = source
         return {"ok": True, "hex_path": str(hexf), "warnings": errors[:20]}
 
     def _run_tool(self, name: str, args: dict) -> dict:
         s = self.sim
         try:
             if name == "load_hex":
-                s.load_hex(args["path"])
+                p = Path(str(args["path"])).resolve()
+                allowed = [Path(self.cfg.workdir).resolve(),
+                           (Path(__file__).resolve().parent.parent / "examples").resolve()]
+                if not any(p.is_relative_to(a) for a in allowed):
+                    return {"error": "chemin refuse : seuls agent_work/ et examples/ sont autorises"}
+                s.load_hex(str(p))
+                src = self._assembled.get(str(p))
+                if src is not None:
+                    self.editor_source = src
                 words = sum(1 for a in range(255) if s.read_rom(a) != 0x0FFF)
                 return {"ok": True, "program_words": words, "words_free": 255 - words}
             if name == "configure":
@@ -325,10 +580,12 @@ class Agent:
                 s.reset()
                 return {"ok": True}
             if name == "run":
-                reason = s.run(int(args["max_cycles"]))
-                return {"stop_reason": reason, **self._summary()}
+                limit = max(1, min(int(args["max_cycles"]), MAX_RUN_CYCLES))
+                reason = s.run(limit)
+                return {"stop_reason": reason, "max_cycles_used": limit, **self._summary(),
+                        "pin_periods": self._pin_periods()}
             if name == "step":
-                cycles = s.step(int(args.get("n", 1)))
+                cycles = s.step(max(1, min(int(args.get("n", 1)), MAX_STEP_INSTR)))
                 return {"cycles_consumed": cycles, **self._summary()}
             if name == "set_pin":
                 s.set_pin(int(args["pin"]), int(args["level"]))
@@ -347,11 +604,13 @@ class Agent:
             if name == "get_trace":
                 trace = s.trace()
                 edges = trace.get("edges", [])
-                last: Dict[int, int] = {}
-                for e in edges:               # les periodes derivees sont aussi des valeurs lues
-                    if e["pin"] in last:
-                        self.ledger.add(e["cycle"] - last[e["pin"]])
-                    last[e["pin"]] = e["cycle"]
+                hist: Dict[int, list] = {}
+                for e in edges:               # ecarts entre fronts voisins ET periode complete
+                    prev = hist.setdefault(e["pin"], [])
+                    for c in prev:
+                        self.ledger.add(e["cycle"] - c)
+                    prev.append(e["cycle"])
+                    del prev[:-2]
                 return trace
             if name == "get_events":
                 return s.events()
@@ -368,17 +627,28 @@ class Agent:
             return {"error": f"arguments invalides : {exc}"}
         except subprocess.TimeoutExpired:
             return {"error": "l'assembleur a depasse le delai"}
+        except OSError as exc:
+            return {"error": f"erreur systeme : {type(exc).__name__}"}
+        except Exception as exc:  # noqa: BLE001 - un appel d'outil doit toujours produire un resultat
+            return {"error": f"erreur interne : {type(exc).__name__}: {exc}"}
 
     # -- boucle principale ---------------------------------------------
     def ask(self, question: str) -> str:
         self._iterations = 0
+        self.editor_source = None
+        self._human_wait_s = 0.0
         start_len = len(self.messages)
         collect_numbers(question, self.ledger)
         self.messages.append({"role": "user", "content": question})
         self.journal.log("question", text=question)
         calls = 0
         final = ""
+        deadline = time.monotonic() + self.cfg.max_total_s
         while True:
+            if time.monotonic() - self._human_wait_s >= deadline:
+                final = (f"[Delai total de {self.cfg.max_total_s:.0f} s depasse : arret de la boucle. "
+                         "Les resultats du simulateur restent disponibles.]")
+                break
             if calls >= self.cfg.max_llm_calls:
                 final = (f"[Plafond de {self.cfg.max_llm_calls} appels au LLM atteint : "
                          "arret de la boucle. Les resultats du simulateur restent disponibles.]")
@@ -388,12 +658,16 @@ class Agent:
                             "messages": self.messages}
             self.journal.log("llm_request", **payload_info)
             try:
-                resp = self.provider.chat(SYSTEM_PROMPT, self.messages, TOOLS)
+                resp = self.provider.chat(self._system(), self.messages, TOOLS)
             except LLMUnavailable as exc:
                 self.journal.log("llm_unavailable", reason=str(exc))
                 del self.messages[start_len:]       # historique coherent : question non traitee
                 return (f"[LLM indisponible : {exc}. Le simulateur reste utilisable : "
                         "commandes /load, /run, /state, /trace, /events, /dis, /pin.]")
+            except (KeyError, TypeError, ValueError, IndexError) as exc:
+                self.journal.log("llm_bad_response", reason=repr(exc))
+                del self.messages[start_len:]
+                return f"[Reponse du LLM inexploitable ({type(exc).__name__}). Reessaie.]"
             calls += 1
             self.messages.append({"role": "assistant", "content": resp["content"]})
             if not resp["tool_calls"]:
@@ -402,7 +676,11 @@ class Agent:
             results = []
             for call in resp["tool_calls"]:
                 self.journal.log("tool_call", name=call["name"], input=call["input"])
-                result = self._run_tool(call["name"], call["input"])
+                if call["name"] == "assemble":      # ne touche pas au simulateur : pas de verrou
+                    result = self._run_tool(call["name"], call["input"])
+                else:
+                    with self._sim_lock:
+                        result = self._run_tool(call["name"], call["input"])
                 collect_numbers(result, self.ledger)
                 if call["name"] == "assemble":
                     collect_numbers(call["input"].get("source", ""), self.ledger)
@@ -474,6 +752,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(CONSENT.format(provider=cfg.provider, model=cfg.model, log=cfg.log_path))
         if _default_confirm("Autoriser l'envoi ?"):
             agent = Agent(sim, make_provider(cfg), cfg)
+            if args.hex:
+                agent.set_loaded_program(args.hex)
         else:
             print("Envoi refuse : mode degrade (simulateur seul).")
     print("Commandes locales : /load f.hex  /run N  /step N  /state  /trace  /events  "
@@ -490,6 +770,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if line.startswith("/"):
             out = local_command(sim, line)
             print(out if out is not None else "commande inconnue")
+            if agent is not None and out == "programme charge":
+                agent.set_loaded_program(line.split()[1])
         elif agent is None:
             print("Agent IA inactif (mode degrade) : utilisez les commandes locales.")
         else:

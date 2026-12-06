@@ -225,6 +225,31 @@ class SafetyTests(AgentBase):
         self.assertTrue({"run", "get_state", "assemble", "load_hex"} <= names)
 
 
+class LoadedProgramContextTests(AgentBase):
+    def test_loaded_program_is_announced_to_the_llm(self):
+        self.sim.load_hex(str(HEX / "blink.hex"))
+        agent = self.agent([{"text": "ok"}])
+        agent.set_loaded_program("examples/hex/blink.hex")
+        agent.ask("Que fait ce programme ?")
+        system = self.provider.requests[0]["system"]
+        self.assertIn("examples/hex/blink.hex", system)
+        self.assertIn("deja charge", system)
+        self.assertTrue(system.startswith(pa.SYSTEM_PROMPT))
+
+    def test_no_note_without_loaded_program(self):
+        agent = self.agent([{"text": "ok"}])
+        agent.ask("Bonjour ?")
+        self.assertEqual(self.provider.requests[0]["system"], pa.SYSTEM_PROMPT)
+
+    def test_failed_load_hex_keeps_program(self):
+        self.sim.load_hex(str(HEX / "blink.hex"))
+        before = self.sim.read_rom(0)
+        agent = self.agent([])
+        out = agent._run_tool("load_hex", {"path": "current.hex"})
+        self.assertIn("error", out)
+        self.assertEqual(self.sim.read_rom(0), before)
+
+
 class DegradedModeTests(AgentBase):
     def test_llm_down_simulator_still_works(self):
         agent = self.agent([], fail=True)
@@ -247,6 +272,189 @@ class DegradedModeTests(AgentBase):
         self.assertEqual((cfg.model, cfg.timeout_s, cfg.max_llm_calls), ("autre-modele", 5, 2))
         example = pa.AgentConfig.load(str(ROOT / "scripts" / "config.example.json"))
         self.assertEqual(example.api_key_env, "ANTHROPIC_API_KEY")
+
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+
+class FakeHTTP:
+    """Remplace urllib.request.urlopen : renvoie des reponses Gemini pre-enregistrees."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.requests = []
+
+    def __call__(self, req, timeout=None):
+        import io
+        import urllib.error
+        self.requests.append(req)
+        reply = self.replies.pop(0)
+        if isinstance(reply, int):                     # code d'erreur HTTP
+            raise urllib.error.HTTPError(req.full_url, reply, "err", {}, io.BytesIO(b"{}"))
+        if isinstance(reply, tuple):                   # (code, corps JSON)
+            raise urllib.error.HTTPError(req.full_url, reply[0], "err", {},
+                                         io.BytesIO(json.dumps(reply[1]).encode()))
+        outer = self
+
+        class Resp:
+            def read(self):
+                return json.dumps(reply).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return Resp()
+
+
+def gem_parts(*parts):
+    return {"candidates": [{"content": {"role": "model", "parts": list(parts)}, "finishReason": "STOP"}]}
+
+
+class GeminiTests(AgentBase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.provider, self.cfg.model, self.cfg.api_url = "gemini", "gemini-test", GEMINI_URL
+        self.sleeps = []
+        self.gp = pa.GeminiProvider(self.cfg, sleep=self.sleeps.append)
+
+    def with_http(self, replies):
+        import unittest.mock as mock
+        self.http = FakeHTTP(replies)
+        patcher = mock.patch.object(pa.urllib.request, "urlopen", self.http)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_make_provider_and_https_and_missing_key(self):
+        self.assertIsInstance(pa.make_provider(self.cfg), pa.GeminiProvider)
+        with self.assertRaises(ValueError):
+            pa.GeminiProvider(pa.AgentConfig(provider="gemini", api_url="http://x/{model}"))
+        os.environ.pop("P10_TEST_KEY", None)
+        with self.assertRaises(pa.LLMUnavailable):
+            self.gp.chat("s", [], [])
+
+    def test_tools_conversion(self):
+        decls = pa.GeminiProvider.convert_tools(pa.TOOLS)[0]["functionDeclarations"]
+        by_name = {d["name"]: d for d in decls}
+        self.assertNotIn("parameters", by_name["get_state"])          # pas d'objet vide
+        self.assertEqual(by_name["run"]["parameters"]["required"], ["max_cycles"])
+        self.assertNotIn("required", by_name["step"]["parameters"])   # liste vide retiree
+        self.assertEqual(len(decls), len(pa.TOOLS))
+
+    def test_messages_conversion_keeps_signature_and_names(self):
+        msgs = [{"role": "user", "content": "Q"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "je regarde"},
+                    {"type": "tool_use", "id": "gemini_call_1", "name": "run", "input": {"max_cycles": 5},
+                     "thought_signature": "SIG-A"}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "gemini_call_1", "content": json.dumps({"pc": "0x001"})}]}]
+        c = pa.GeminiProvider.convert_messages(msgs)
+        self.assertEqual([x["role"] for x in c], ["user", "model", "user"])
+        fc = c[1]["parts"][1]
+        self.assertEqual(fc["functionCall"], {"name": "run", "args": {"max_cycles": 5}})
+        self.assertEqual(fc["thoughtSignature"], "SIG-A")
+        self.assertEqual(c[2]["parts"][0]["functionResponse"], {"name": "run", "response": {"pc": "0x001"}})
+        self.assertNotIn("id", fc["functionCall"])                    # id genere par nous : jamais envoye
+
+    def test_native_gemini_ids_round_trip(self):
+        """Gemini 3+ : l'id du functionCall doit revenir dans le functionResponse (3.8 Flash)."""
+        self.with_http([gem_parts({"functionCall": {"id": "8f2b1a3c", "name": "get_state", "args": {}},
+                                   "thoughtSignature": "SIG-N"})])
+        out = self.gp.chat("s", [{"role": "user", "content": "q"}], pa.TOOLS)
+        self.assertEqual(out["tool_calls"][0]["id"], "8f2b1a3c")
+        msgs = [{"role": "user", "content": "q"}, {"role": "assistant", "content": out["content"]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "8f2b1a3c",
+                                              "content": json.dumps({"pc": "0x000"})}]}]
+        c = pa.GeminiProvider.convert_messages(msgs)
+        self.assertEqual(c[1]["parts"][0]["functionCall"]["id"], "8f2b1a3c")
+        self.assertEqual(c[1]["parts"][0]["thoughtSignature"], "SIG-N")
+        self.assertEqual(c[2]["parts"][0]["functionResponse"]["id"], "8f2b1a3c")
+
+    def test_text_signature_kept_and_thinking_level(self):
+        out = pa.GeminiProvider.convert_messages([{"role": "assistant", "content": [
+            {"type": "text", "text": "ok", "thought_signature": "SIG-T"}]}])
+        self.assertEqual(out[0]["parts"][0], {"text": "ok", "thoughtSignature": "SIG-T"})
+        self.assertNotIn("thinkingConfig", self.gp.build_payload("s", [], [])["generationConfig"])
+        self.cfg.thinking_level = "low"
+        gen = pa.GeminiProvider(self.cfg).build_payload("s", [], [])["generationConfig"]
+        self.assertEqual(gen["thinkingConfig"], {"thinkingLevel": "low"})
+
+    def test_retry_on_503_then_success(self):
+        self.with_http([503, 503, gem_parts({"text": "ok"})])
+        self.assertEqual(self.gp.chat("s", [{"role": "user", "content": "q"}], [])["text"], "ok")
+        self.assertEqual(self.sleeps, [5.0, 10.0])
+        self.with_http([503, 503, 503])
+        with self.assertRaises(pa.LLMUnavailable) as ctx:
+            self.gp.chat("s", [{"role": "user", "content": "q"}], [])
+        self.assertIn("surcharge", str(ctx.exception))
+
+    def test_full_agent_loop_over_gemini_format(self):
+        self.sim.load_hex(str(HEX / "blink.hex"))
+        self.with_http([
+            gem_parts({"functionCall": {"name": "run", "args": {"max_cycles": 100}}, "thoughtSignature": "SIG-1"}),
+            gem_parts({"thought": True, "text": "reflexion interne"},
+                      {"text": "Le programme a tourne, PC = %s." % "{pc}"}),
+        ])
+        agent = pa.Agent(self.sim, self.gp, self.cfg, confirm=lambda q: False)
+        pc = None
+
+        # la reponse finale cite le PC reel : on le calcule apres l'execution de l'outil
+        orig = agent._run_tool
+
+        def spy(name, args):
+            nonlocal pc
+            out = orig(name, args)
+            pc = out.get("pc", pc)
+            self.http.replies[0]["candidates"][0]["content"]["parts"][1]["text"] = f"PC = {pc}."
+            return out
+        agent._run_tool = spy
+        answer = agent.ask("Que fait le programme ?")
+        self.assertEqual(answer, f"PC = {pc}.")                       # le resume de reflexion n'est pas reinjecte
+        second = json.loads(self.http.requests[1].data)
+        parts = [p for c in second["contents"] for p in c["parts"]]
+        self.assertTrue(any(p.get("thoughtSignature") == "SIG-1" for p in parts))
+        self.assertTrue(any("functionResponse" in p and p["functionResponse"]["name"] == "run" for p in parts))
+        req = self.http.requests[0]
+        self.assertEqual(req.get_header("X-goog-api-key"), SECRET)
+        self.assertNotIn(SECRET, req.full_url)                         # cle jamais dans l'URL
+        self.assertIn("gemini-test:generateContent", req.full_url)
+        log = Path(self.cfg.log_path).read_text(encoding="utf-8")
+        self.assertNotIn(SECRET, log)
+
+    def test_retry_on_429_then_success(self):
+        retry = {"error": {"details": [{"retryDelay": "22s"}]}}
+        self.with_http([(429, retry), gem_parts({"text": "ok"})])
+        self.assertEqual(self.gp.chat("s", [{"role": "user", "content": "q"}], [])["text"], "ok")
+        self.assertEqual(self.sleeps, [23.0])
+        self.assertEqual(len(self.http.requests), 2)
+
+    def test_429_daily_quota_is_not_retried(self):
+        self.with_http([(429, {"error": {"details": [{"retryDelay": "70236s"}]}})])
+        with self.assertRaises(pa.LLMUnavailable) as ctx:
+            self.gp.chat("s", [{"role": "user", "content": "q"}], [])
+        self.assertIn("quota", str(ctx.exception))
+        self.assertEqual(self.sleeps, [])
+
+    def test_errors_become_degraded_mode(self):
+        for code, word in ((404, "modele introuvable"), (403, "acces refuse"), (400, "requete refusee")):
+            self.with_http([code])
+            with self.assertRaises(pa.LLMUnavailable) as ctx:
+                self.gp.chat("s", [{"role": "user", "content": "q"}], [])
+            self.assertIn(word, str(ctx.exception))
+        self.with_http([{"candidates": [{"finishReason": "MAX_TOKENS"}]}])
+        with self.assertRaises(pa.LLMUnavailable) as ctx:
+            self.gp.chat("s", [{"role": "user", "content": "q"}], [])
+        self.assertIn("max_tokens", str(ctx.exception))
+        self.with_http([404])
+        agent = pa.Agent(self.sim, self.gp, self.cfg, confirm=lambda q: False)
+        self.assertIn("LLM indisponible", agent.ask("Bonjour ?"))
+
+    def test_gemini_config_example(self):
+        cfg = pa.AgentConfig.load(str(ROOT / "scripts" / "config.gemini.example.json"))
+        self.assertEqual((cfg.provider, cfg.api_key_env), ("gemini", "GEMINI_API_KEY"))
+        self.assertIsInstance(pa.make_provider(cfg), pa.GeminiProvider)
 
 
 if __name__ == "__main__":

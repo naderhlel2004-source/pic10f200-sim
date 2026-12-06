@@ -1,0 +1,13 @@
+{
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "api_url": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+  "api_key_env": "GEMINI_API_KEY",
+  "timeout_s": 90,
+  "max_tokens": 16384,
+  "max_llm_calls": 12,
+  "max_iterations": 5,
+  "assembler": "gpasm",
+  "workdir": "agent_work",
+  "log_path": "agent_log.jsonl"
+}
