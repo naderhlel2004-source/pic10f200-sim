@@ -97,8 +97,9 @@ p10_status_t p10_get_state_json(const p10sim_t *s, char *buf, size_t len)
     for (i = 0; i < P10_RAM_BYTES; i++) {
         wr(&w, "%s\"0x%02X\"", i ? "," : "", s->ram[i]);
     }
-    wr(&w, "],\"sleeping\":%s,\"last_reset\":\"%s\",\"prescaler\":%u,"
-           "\"wdt_count\":%llu,",
+    wr(&w, "],\"forced\":[%d,%d,%d,%d],\"sleeping\":%s,\"last_reset\":\"%s\","
+           "\"prescaler\":%u,\"wdt_count\":%llu,",
+       (int)s->pin_ext[0], (int)s->pin_ext[1], (int)s->pin_ext[2], (int)s->pin_ext[3],
        s->sleeping ? "true" : "false", reset_name(s->last_reset),
        (unsigned)s->presc, (unsigned long long)s->wdt_count);
     wr(&w, "\"config\":{\"mclre\":%d,\"wdte\":%d,\"wdt_period\":%u},",

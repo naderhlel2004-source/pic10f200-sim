@@ -175,6 +175,8 @@ p10_status_t p10_load_hex_buffer(p10sim_t *s, const char *text)
                 s->rom[w] = (uint16_t)(((hi << 8) | lo) & 0x0FFFu);
             }
         }
+        s->cfg_mclre = 0;                        /* defauts si pas de mot de config */
+        s->cfg_wdte = 0;
         if (img->cfg_set[0] || img->cfg_set[1]) {
             unsigned lo = img->cfg_set[0] ? img->cfg[0] : 0xFFu;
             unsigned hi = img->cfg_set[1] ? img->cfg[1] : 0x0Fu;
